@@ -2,11 +2,11 @@
 
 - **Namespace:** `custom`
 - **Author:** Damian Kosik
-- **Version:** 1.2.0
+- **Version:** 1.2.1
 
 ## Overview
 
-Custom Parent-Child integration connecting **Netatmo Energy API** (`homestatus`, `homesdata`, `setroomthermpoint`, `setthermmode`, `switchhomeschedule`, and **Webhooks**) with **Hubitat Elevation**. It automatically discovers rooms and assigned radiator valves/thermostats, synchronizes temperatures, battery levels, window-open states, RF/Wi-Fi signal quality, and boiler relay status in real time via Webhooks, and allows full setpoint, schedule, and global heating mode control directly from Hubitat dashboards and Rule Machine.
+Custom Parent-Child integration connecting **Netatmo Energy API** (`homestatus`, `homesdata`, `setroomthermpoint`, `setthermmode`, `switchhomeschedule`, and **Webhooks**) with **Hubitat Elevation**. It automatically discovers rooms and assigned radiator valves/thermostats, synchronizes temperatures, battery levels, window-open states, Auto-Adapt anticipation, manual setpoint expiration times, RF/Wi-Fi signal quality, and boiler relay status in real time via Webhooks, and allows full setpoint, schedule, and global heating mode control directly from Hubitat dashboards and Rule Machine.
 
 ---
 
@@ -15,7 +15,7 @@ Custom Parent-Child integration connecting **Netatmo Energy API** (`homestatus`,
 | File | Hubitat Component | Namespace | Description |
 | :--- | :--- | :--- | :--- |
 | `netatmo-homestatus-app.groovy` | Parent App (**Apps Code**) | `custom` | Handles OAuth2 authorization, automatic token refresh, Webhook push receiver, room/module/schedule mapping, periodic fallback polling, and API write requests. |
-| `netatmo-virtual-thermostat-driver.groovy` | Child Driver (**Drivers Code**) | `custom` | Represents each Netatmo room as a thermostat device with temperature, setpoint, battery, open-window contact, RF/Wi-Fi signal, boiler status, and schedule/mode commands. |
+| `netatmo-virtual-thermostat-driver.groovy` | Child Driver (**Drivers Code**) | `custom` | Represents each Netatmo room as a thermostat device with temperature, setpoint, expiration time, Auto-Adapt state, battery, open-window contact, RF/Wi-Fi signal, boiler status, and schedule/mode commands. |
 | `packageManifest.json` | Hubitat Package Manager | `custom` | HPM package manifest referencing the repository source files. |
 | `repository.json` | Hubitat Package Manager | `custom` | HPM custom repository descriptor for `DamianKosik/HubitatNetatmoIntegration`. |
 
@@ -69,6 +69,9 @@ Custom Parent-Child integration connecting **Netatmo Energy API** (`homestatus`,
 | `heatingPowerRequest` | Number (`%`) | Valve opening / heat demand percentage (`0`–`100%`). |
 | `contact` | Enum | `open` if open window is detected (`open_window: true`), otherwise `closed`. |
 | `setpointMode` | String | Room setpoint mode (`schedule`, `manual`, `hg`, `away`). |
+| `setpointEndTime` | String | Formatted expiration date/time (`yyyy-MM-dd HH:mm`) for manual/temporary overrides, or `"none"`. |
+| `setpointEndTimestamp` | Number | Raw Unix timestamp (seconds) when manual setpoint expires (`therm_setpoint_end_time`), or `0`. |
+| `anticipating` | String | `"true"` when Netatmo Auto-Adapt pre-heating is active; `"false"` otherwise. |
 | `homeMode` | String | Global home heating mode (`schedule`, `away`, `hg`). |
 | `activeSchedule` | String | Name of the currently active heating schedule. |
 | `boilerStatus` | String | Boiler relay state (`on` / `off`) from `NAPlug` / `NATherm1` (`boiler_status`). |

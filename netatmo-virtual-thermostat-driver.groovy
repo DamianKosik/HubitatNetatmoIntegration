@@ -14,6 +14,9 @@ metadata {
         command "setSchedule", [[name: "Schedule Name or ID*", type: "STRING", description: "Exact schedule name (e.g. Weekend) or schedule ID"]]
 
         attribute "setpointMode", "string"
+        attribute "setpointEndTime", "string"
+        attribute "setpointEndTimestamp", "number"
+        attribute "anticipating", "string"
         attribute "homeMode", "string"
         attribute "activeSchedule", "string"
         attribute "heatingPowerRequest", "number"
@@ -38,6 +41,25 @@ def updateData(roomData, modulesList = [], String globalMode = null, Map systemI
     if (roomData.therm_setpoint_mode != null) {
         sendEvent(name: "setpointMode", value: roomData.therm_setpoint_mode)
     }
+
+    // Manual / temporary setpoint expiration time (Unix timestamp in seconds)
+    if (roomData.therm_setpoint_end_time != null && (roomData.therm_setpoint_end_time as Long) > 0) {
+        long endTs = roomData.therm_setpoint_end_time as Long
+        def formattedEnd = new Date(endTs * 1000L).format("yyyy-MM-dd HH:mm", location.timeZone)
+        sendEvent(name: "setpointEndTimestamp", value: endTs)
+        sendEvent(name: "setpointEndTime", value: formattedEnd)
+    } else {
+        sendEvent(name: "setpointEndTimestamp", value: 0)
+        sendEvent(name: "setpointEndTime", value: "none")
+    }
+
+    // Auto-Adapt pre-heating flag
+    if (roomData.anticipating != null) {
+        sendEvent(name: "anticipating", value: roomData.anticipating.toString())
+    } else {
+        sendEvent(name: "anticipating", value: "false")
+    }
+
     if (globalMode != null) {
         sendEvent(name: "homeMode", value: globalMode)
     }
@@ -76,7 +98,7 @@ def updateData(roomData, modulesList = [], String globalMode = null, Map systemI
         // Extract RF radio signal strength (lowest among room modules)
         def rfModules = modulesList.findAll { it.rf_strength != null }
         if (rfModules) {
-            int lowestRf = rfModules.collect { it.rf_strength as Integer }.max() // higher value = weaker signal (e.g. 85 vs 60)
+            int lowestRf = rfModules.collect { it.rf_strength as Integer }.max()
             sendEvent(name: "rfDbm", value: lowestRf, unit: "dBm")
             sendEvent(name: "rfStrength", value: calculateRfPercentage(lowestRf), unit: "%")
         }
@@ -147,6 +169,8 @@ def resumeSchedule() {
     def roomId = device.deviceNetworkId.replace("netatmo-room-", "")
     if (parent.resumeRoomSchedule(roomId)) {
         sendEvent(name: "setpointMode", value: "schedule")
+        sendEvent(name: "setpointEndTime", value: "none")
+        sendEvent(name: "setpointEndTimestamp", value: 0)
         runIn(5, "refresh")
     }
 }
