@@ -13,6 +13,7 @@ metadata {
         command "setModeFrostGuard"
         command "setSchedule", [[name: "Schedule Name or ID*", type: "STRING", description: "Exact schedule name (e.g. Weekend) or schedule ID"]]
 
+        attribute "thermostatSetpoint", "number"
         attribute "setpointMode", "string"
         attribute "setpointEndTime", "string"
         attribute "setpointEndTimestamp", "number"
@@ -37,6 +38,7 @@ def updateData(roomData, modulesList = [], String globalMode = null, Map systemI
     }
     if (roomData.therm_setpoint_temperature != null) {
         sendEvent(name: "heatingSetpoint", value: roomData.therm_setpoint_temperature, unit: "°C")
+        sendEvent(name: "thermostatSetpoint", value: roomData.therm_setpoint_temperature, unit: "°C")
     }
     if (roomData.therm_setpoint_mode != null) {
         sendEvent(name: "setpointMode", value: roomData.therm_setpoint_mode)
@@ -160,8 +162,9 @@ def setHeatingSetpoint(temperature) {
     log.debug "Sending new heating setpoint: ${targetTemp}°C for room ${roomId}"
     if (parent.setRoomThermpoint(roomId, targetTemp)) {
         sendEvent(name: "heatingSetpoint", value: targetTemp, unit: "°C")
+        sendEvent(name: "thermostatSetpoint", value: targetTemp, unit: "°C")
         sendEvent(name: "setpointMode", value: "manual")
-        runIn(5, "refresh")
+        runIn(10, "refresh")
     }
 }
 
@@ -171,7 +174,7 @@ def resumeSchedule() {
         sendEvent(name: "setpointMode", value: "schedule")
         sendEvent(name: "setpointEndTime", value: "none")
         sendEvent(name: "setpointEndTimestamp", value: 0)
-        runIn(5, "refresh")
+        runIn(10, "refresh")
     }
 }
 

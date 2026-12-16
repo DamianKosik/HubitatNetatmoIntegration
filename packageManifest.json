@@ -1,12 +1,12 @@
 {
   "packageName": "Netatmo HomeStatus Integration",
   "author": "Damian Kosik",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "minimumHEVersion": "2.3.5",
   "dateReleased": "2026-12-16",
   "documentationLink": "https://github.com/DamianKosik/HubitatNetatmoIntegration/blob/main/README.md",
   "communityLink": "https://github.com/DamianKosik/HubitatNetatmoIntegration",
-  "releaseNotes": "v1.2.1 - Exposed Auto-Adapt pre-heating flag (anticipating) and manual setpoint expiration attributes (setpointEndTime, setpointEndTimestamp) in the child thermostat driver.",
+  "releaseNotes": "v1.2.2 - Added synchronized OAuth2 token refresh protection, safe pollInterval and homeId guards, explicit NAPlug/NATherm1 module filtering, optional deleted room pruning, and thermostatSetpoint dashboard compatibility.",
   "apps": [
     {
       "id": "e8d4f3a1-6b2c-4e9a-9f1d-3c7b8a2e5d10",

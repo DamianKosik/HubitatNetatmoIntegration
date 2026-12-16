@@ -1,3 +1,5 @@
+import groovy.transform.Synchronized
+
 definition(
     name: "Netatmo HomeStatus Integration",
     namespace: "custom",
@@ -21,6 +23,7 @@ def mainPage() {
             input "homeId", "text", title: "Home ID", required: true
             input "pollInterval", "enum", title: "Fallback Polling Interval (minutes)", options: ["1", "5", "10", "15", "30"], defaultValue: "15"
             input "overrideHours", "number", title: "Manual Setpoint Duration (hours, 0 = permanent)", defaultValue: 3, range: "0..24"
+            input "pruneDeletedRooms", "bool", title: "Automatically remove child devices for rooms deleted in Netatmo", defaultValue: false
         }
         
         if (clientId && clientSecret) {
@@ -30,7 +33,7 @@ def mainPage() {
                 }
                 def callbackUrl = "${getHubUID()}/apps/${app.id}/oauth/callback?access_token=${state.accessToken}"
                 def scopes = "read_thermostat%20write_thermostat%20read_station"
-                def oauthUrl = "https://api.netatmo.com/oauth2/authorize?client_id=${clientId}&redirect_uri=${URLEncoder.encode(getRedirectUrl(), 'UTF-8')}&scope=${scopes}&state=${URLEncoder.encode(callbackUrl, 'UTF-8')}"
+                def oauthUrl = "https://api.netatmo.com/oauth2/authorize?client_id=${clientId?.trim()}&redirect_uri=${URLEncoder.encode(getRedirectUrl(), 'UTF-8')}&scope=${scopes}&state=${URLEncoder.encode(callbackUrl, 'UTF-8')}"
                 
                 def statusText = state.refreshToken ? "Status: CONNECTED (click to refresh permissions)" : "Status: NOT CONNECTED (click to log in)"
                 href(name: "authHref", title: "Connect to Netatmo Account", required: false, url: oauthUrl, description: statusText)
@@ -164,6 +167,7 @@ def oauthCallback() {
             if (resp.status == 200) {
                 state.authToken = resp.data.access_token
                 state.refreshToken = resp.data.refresh_token
+                state.lastTokenRefresh = now()
                 log.info "Netatmo authorization (with write permissions) completed successfully!"
                 fetchHomeMetadata()
             }
@@ -175,10 +179,17 @@ def oauthCallback() {
     }
 }
 
+@Synchronized
 def refreshAccessToken() {
     if (!state.refreshToken) {
         log.warn "Missing refreshToken - re-authorization required in app settings."
         return false
+    }
+
+    // Prevent concurrent threads from reusing an already-rotated refresh_token
+    if (state.authToken && state.lastTokenRefresh && (now() - (state.lastTokenRefresh as Long)) < 10000L) {
+        log.debug "Access token was already refreshed within the last 10 seconds; reusing fresh token."
+        return true
     }
 
     def tokenParams = [
@@ -196,10 +207,14 @@ def refreshAccessToken() {
             if (resp.status == 200) {
                 state.authToken = resp.data.access_token
                 state.refreshToken = resp.data.refresh_token
+                state.lastTokenRefresh = now()
                 log.debug "Successfully refreshed Netatmo access token."
                 return true
             }
         }
+    } catch (groovyx.net.http.HttpResponseException e) {
+        def errBody = e.response?.data ?: "No response body"
+        log.error "HTTP error refreshing token (${e.statusCode}): ${errBody}"
     } catch (e) {
         log.error "Error refreshing token: ${e}"
     }
@@ -218,7 +233,8 @@ def updated() {
 def initialize() {
     if (state.authToken && homeId?.trim()) {
         fetchHomeMetadata()
-        "runEvery${pollInterval}Minutes"(pollHomeStatus)
+        def interval = pollInterval ?: "15"
+        "runEvery${interval}Minutes"(pollHomeStatus)
         pollHomeStatus()
     }
 }
@@ -327,6 +343,11 @@ def switchHomeSchedule(String scheduleIdOrName, Boolean isRetry = false) {
         return false
     }
 
+    if (!homeId?.trim()) {
+        log.error "Home ID is empty! Please enter your Home ID in app settings."
+        return false
+    }
+
     if (!state.schedules) {
         fetchHomeMetadata()
     }
@@ -388,6 +409,11 @@ def setGlobalThermMode(String mode, Boolean isRetry = false) {
         return false
     }
 
+    if (!homeId?.trim()) {
+        log.error "Home ID is empty! Please enter your Home ID in app settings."
+        return false
+    }
+
     if (!(mode in ["schedule", "away", "hg"])) {
         log.error "Invalid global heating mode requested: ${mode}"
         return false
@@ -430,6 +456,11 @@ def setGlobalThermMode(String mode, Boolean isRetry = false) {
 def setRoomThermpoint(String roomId, BigDecimal temp, Boolean isRetry = false) {
     if (!state.authToken) {
         log.warn "Missing authorization token."
+        return false
+    }
+
+    if (!homeId?.trim()) {
+        log.error "Home ID is empty! Please enter your Home ID in app settings."
         return false
     }
 
@@ -478,6 +509,11 @@ def setRoomThermpoint(String roomId, BigDecimal temp, Boolean isRetry = false) {
 def resumeRoomSchedule(String roomId, Boolean isRetry = false) {
     if (!state.authToken) return false
 
+    if (!homeId?.trim()) {
+        log.error "Home ID is empty! Please enter your Home ID in app settings."
+        return false
+    }
+
     def params = [
         uri: "https://api.netatmo.com/api/setroomthermpoint",
         headers: ["Authorization": "Bearer ${state.authToken}"],
@@ -523,20 +559,24 @@ def parseHomeStatus(data) {
         state.thermMode = home.therm_mode
     }
 
-    // Index modules by ID and extract relay/boiler status (NAPlug / NATherm1)
+    // Index modules by ID and extract relay/boiler status explicitly by module type
     def moduleById = [:]
     def systemInfo = [:]
     
     modules?.each { mod ->
         moduleById[mod.id] = mod
-        if (mod.boiler_status != null) {
+        if (mod.type == "NAPlug") {
+            if (mod.wifi_strength != null) {
+                systemInfo.wifiDbm = mod.wifi_strength as Integer
+            }
+            if (mod.reachable != null) {
+                systemInfo.relayReachable = mod.reachable.toString()
+            }
+        }
+        if (mod.type in ["NATherm1", "OTM"] && mod.boiler_status != null) {
             systemInfo.boilerStatus = mod.boiler_status ? "on" : "off"
-        }
-        if (mod.wifi_strength != null) {
-            systemInfo.wifiDbm = mod.wifi_strength as Integer
-        }
-        if (mod.type == "NAPlug" && mod.reachable != null) {
-            systemInfo.relayReachable = mod.reachable.toString()
+        } else if (mod.boiler_status != null && systemInfo.boilerStatus == null) {
+            systemInfo.boilerStatus = mod.boiler_status ? "on" : "off"
         }
     }
 
@@ -544,8 +584,11 @@ def parseHomeStatus(data) {
         systemInfo.activeSchedule = state.schedules[state.activeScheduleId] ?: state.activeScheduleId
     }
 
+    Set activeDnis = [] as Set
+
     rooms.each { room ->
         def dni = "netatmo-room-${room.id}"
+        activeDnis.add(dni)
         def friendlyName = state.roomNames?."${room.id}" ?: "Room ${room.id}"
         def deviceLabel = "Netatmo ${friendlyName}"
         
@@ -566,5 +609,15 @@ def parseHomeStatus(data) {
         def assignedModules = assignedModuleIds.collect { moduleById[it] }.findAll { it != null }
         
         child.updateData(room, assignedModules, state.thermMode, systemInfo)
+    }
+
+    // Optionally prune child devices for rooms that no longer exist in Netatmo
+    if (pruneDeletedRooms) {
+        getChildDevices().each { child ->
+            if (child.deviceNetworkId?.startsWith("netatmo-room-") && !(child.deviceNetworkId in activeDnis)) {
+                log.info "Removing deleted Netatmo room device: ${child.label} (${child.deviceNetworkId})"
+                deleteChildDevice(child.deviceNetworkId)
+            }
+        }
     }
 }
