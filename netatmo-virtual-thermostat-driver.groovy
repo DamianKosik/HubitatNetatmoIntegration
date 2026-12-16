@@ -11,16 +11,24 @@ metadata {
         command "setModeSchedule"
         command "setModeAway"
         command "setModeFrostGuard"
+        command "setSchedule", [[name: "Schedule Name or ID*", type: "STRING", description: "Exact schedule name (e.g. Weekend) or schedule ID"]]
 
         attribute "setpointMode", "string"
         attribute "homeMode", "string"
+        attribute "activeSchedule", "string"
         attribute "heatingPowerRequest", "number"
+        attribute "boilerStatus", "string"
         attribute "reachable", "string"
+        attribute "relayReachable", "string"
         attribute "batteryState", "string"
+        attribute "rfStrength", "number"
+        attribute "rfDbm", "number"
+        attribute "relayWifiStrength", "number"
+        attribute "relayWifiDbm", "number"
     }
 }
 
-def updateData(roomData, modulesList = [], String globalMode = null) {
+def updateData(roomData, modulesList = [], String globalMode = null, Map systemInfo = [:]) {
     if (roomData.therm_measured_temperature != null) {
         sendEvent(name: "temperature", value: roomData.therm_measured_temperature, unit: "°C")
     }
@@ -44,10 +52,34 @@ def updateData(roomData, modulesList = [], String globalMode = null) {
         sendEvent(name: "contact", value: contactState)
     }
 
+    // System-wide attributes (boiler relay, Wi-Fi strength, active schedule)
+    if (systemInfo.boilerStatus != null) {
+        sendEvent(name: "boilerStatus", value: systemInfo.boilerStatus)
+    }
+    if (systemInfo.relayReachable != null) {
+        sendEvent(name: "relayReachable", value: systemInfo.relayReachable)
+    }
+    if (systemInfo.activeSchedule != null) {
+        sendEvent(name: "activeSchedule", value: systemInfo.activeSchedule)
+    }
+    if (systemInfo.wifiDbm != null) {
+        int wifiDbm = systemInfo.wifiDbm as Integer
+        sendEvent(name: "relayWifiDbm", value: wifiDbm, unit: "dBm")
+        sendEvent(name: "relayWifiStrength", value: calculateWifiPercentage(wifiDbm), unit: "%")
+    }
+
     if (modulesList) {
         // Check reachability across all modules in the room
         boolean allReachable = modulesList.every { it.reachable == true }
         sendEvent(name: "reachable", value: allReachable.toString())
+
+        // Extract RF radio signal strength (lowest among room modules)
+        def rfModules = modulesList.findAll { it.rf_strength != null }
+        if (rfModules) {
+            int lowestRf = rfModules.collect { it.rf_strength as Integer }.max() // higher value = weaker signal (e.g. 85 vs 60)
+            sendEvent(name: "rfDbm", value: lowestRf, unit: "dBm")
+            sendEvent(name: "rfStrength", value: calculateRfPercentage(lowestRf), unit: "%")
+        }
 
         // Extract battery info from battery-powered modules (e.g. NRV valves / NATherm1 thermostats)
         def batteryModules = modulesList.findAll { it.battery_level != null || it.battery_state != null }
@@ -72,7 +104,6 @@ private Integer calculateBatteryPercentage(mod) {
         int pct = Math.round(((mv - 2200) / 900.0) * 100)
         return Math.max(0, Math.min(100, pct))
     }
-    // Fallback if only text battery_state is provided
     switch (mod.battery_state) {
         case "full":
         case "high": return 100
@@ -81,6 +112,18 @@ private Integer calculateBatteryPercentage(mod) {
         case "very_low": return 5
         default: return null
     }
+}
+
+private Integer calculateRfPercentage(int rfVal) {
+    // Netatmo RF signal scale: 90 = poor (0%), 60 = full (100%)
+    int pct = Math.round(((90 - rfVal) / 30.0) * 100)
+    return Math.max(0, Math.min(100, pct))
+}
+
+private Integer calculateWifiPercentage(int wifiVal) {
+    // Netatmo Wi-Fi signal scale: 86 = bad (0%), 56 = good (100%)
+    int pct = Math.round(((86 - wifiVal) / 30.0) * 100)
+    return Math.max(0, Math.min(100, pct))
 }
 
 def setHeatingSetpoint(temperature) {
@@ -118,6 +161,10 @@ def setModeAway() {
 
 def setModeFrostGuard() {
     parent.setGlobalThermMode("hg")
+}
+
+def setSchedule(String scheduleNameOrId) {
+    parent.switchHomeSchedule(scheduleNameOrId)
 }
 
 def refresh() {

@@ -1,0 +1,18 @@
+{
+  "author": "Damian Kosik",
+  "gitHubUrl": "https://github.com/DamianKosik/HubitatNetatmoIntegration",
+  "packages": [
+    {
+      "name": "Netatmo HomeStatus Integration",
+      "category": "Control",
+      "location": "https://raw.githubusercontent.com/DamianKosik/HubitatNetatmoIntegration/main/packageManifest.json",
+      "description": "Parent-Child integration for Netatmo Energy API with OAuth2, instant Webhooks, room temperature control, global modes, schedule switching, boiler status, and RF/Wi-Fi diagnostics.",
+      "tags": [
+        "Climate Control",
+        "Thermostat",
+        "Netatmo",
+        "Heating"
+      ]
+    }
+  ]
+}

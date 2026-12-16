@@ -2,7 +2,7 @@ definition(
     name: "Netatmo HomeStatus Integration",
     namespace: "custom",
     author: "Damian Kosik",
-    description: "Netatmo API (homestatus + homesdata + control + modes + battery + webhooks) integration for Hubitat",
+    description: "Netatmo API (homestatus + homesdata + control + modes + schedules + boiler + battery + webhooks) integration for Hubitat",
     category: "Convenience",
     iconUrl: "",
     iconX2Url: "",
@@ -55,6 +55,15 @@ def mainPage() {
                     input "btnModeAway", "button", title: "Set Mode: Away"
                     input "btnModeHg", "button", title: "Set Mode: Frost Guard (HG)"
                 }
+
+                if (state.schedules) {
+                    section("Heating Schedules") {
+                        def activeName = state.activeScheduleId ? (state.schedules[state.activeScheduleId] ?: state.activeScheduleId) : "unknown"
+                        paragraph "Active Schedule: <b>${activeName}</b>"
+                        input "selectedScheduleId", "enum", title: "Select Schedule to Activate", options: state.schedules, required: false
+                        input "btnSwitchSchedule", "button", title: "Switch Active Schedule"
+                    }
+                }
             }
         } else {
             section("OAuth2 Authorization") {
@@ -74,6 +83,13 @@ def appButtonHandler(String btn) {
             break
         case "btnModeHg":
             setGlobalThermMode("hg")
+            break
+        case "btnSwitchSchedule":
+            if (selectedScheduleId) {
+                switchHomeSchedule(selectedScheduleId)
+            } else {
+                log.warn "No schedule selected in dropdown."
+            }
             break
     }
 }
@@ -114,7 +130,10 @@ def webhookHandler() {
     state.lastWebhookEvent = eventType
     log.info "Netatmo Webhook triggered (${eventType}) - refreshing home status immediately."
 
-    // Trigger immediate poll (with 1s delay so Netatmo cloud finishes propagating state)
+    // Refresh metadata too if schedule or topology might have changed
+    if (eventType in ["schedule", "switch_schedule"]) {
+        runIn(1, "fetchHomeMetadata")
+    }
     runIn(1, "pollHomeStatus")
 
     render status: 200, contentType: "text/plain", data: "OK"
@@ -220,6 +239,7 @@ def fetchHomeMetadata(Boolean isRetry = false) {
                 def targetHome = homes?.find { it.id == homeId.trim() }
                 def roomMap = [:]
                 def roomModulesMap = [:]
+                def scheduleMap = [:]
                 
                 targetHome?.rooms?.each { room ->
                     roomMap[room.id] = room.name
@@ -227,12 +247,21 @@ def fetchHomeMetadata(Boolean isRetry = false) {
                         roomModulesMap[room.id] = room.module_ids
                     }
                 }
+
+                targetHome?.schedules?.each { sch ->
+                    scheduleMap[sch.id] = sch.name
+                    if (sch.selected == true) {
+                        state.activeScheduleId = sch.id
+                    }
+                }
+
                 state.roomNames = roomMap
                 state.roomModules = roomModulesMap
+                state.schedules = scheduleMap
                 if (targetHome?.therm_mode) {
                     state.thermMode = targetHome.therm_mode
                 }
-                log.info "Fetched Netatmo room names and module mappings: ${roomMap}"
+                log.info "Fetched Netatmo metadata - Rooms: ${roomMap}, Schedules: ${scheduleMap}"
             }
         }
     } catch (groovyx.net.http.HttpResponseException e) {
@@ -261,7 +290,7 @@ def pollHomeStatus(Boolean isRetry = false) {
         return
     }
 
-    if (!state.roomModules) {
+    if (!state.roomModules || !state.schedules) {
         fetchHomeMetadata()
     }
 
@@ -290,6 +319,67 @@ def pollHomeStatus(Boolean isRetry = false) {
     } catch (e) {
         log.error "Error connecting to Netatmo API: ${e}"
     }
+}
+
+def switchHomeSchedule(String scheduleIdOrName, Boolean isRetry = false) {
+    if (!state.authToken) {
+        log.warn "Missing authorization token."
+        return false
+    }
+
+    if (!state.schedules) {
+        fetchHomeMetadata()
+    }
+
+    // Resolve schedule ID if user passed schedule name
+    String targetScheduleId = null
+    if (state.schedules?.containsKey(scheduleIdOrName)) {
+        targetScheduleId = scheduleIdOrName
+    } else {
+        def foundEntry = state.schedules?.find { k, v -> v?.equalsIgnoreCase(scheduleIdOrName?.trim()) }
+        if (foundEntry) {
+            targetScheduleId = foundEntry.key
+        }
+    }
+
+    if (!targetScheduleId) {
+        log.error "Schedule '${scheduleIdOrName}' not found. Available schedules: ${state.schedules}"
+        return false
+    }
+
+    def params = [
+        uri: "https://api.netatmo.com/api/switchhomeschedule",
+        headers: ["Authorization": "Bearer ${state.authToken}"],
+        body: [
+            home_id: homeId.trim(),
+            schedule_id: targetScheduleId
+        ]
+    ]
+
+    try {
+        httpPost(params) { resp ->
+            if (resp.status == 200) {
+                state.activeScheduleId = targetScheduleId
+                def schName = state.schedules[targetScheduleId] ?: targetScheduleId
+                log.info "Switched active home schedule to: ${schName} (${targetScheduleId})"
+                runIn(3, "pollHomeStatus")
+                return true
+            }
+        }
+    } catch (groovyx.net.http.HttpResponseException e) {
+        def errBody = e.response?.data ?: "No response body"
+        if ((e.statusCode == 403 || e.statusCode == 401) && !isRetry) {
+            log.info "Token expired while switching schedule, refreshing..."
+            if (refreshAccessToken()) {
+                return switchHomeSchedule(scheduleIdOrName, true)
+            }
+        } else {
+            log.error "HTTP error while switching schedule (${e.statusCode}): ${errBody}"
+        }
+    } catch (e) {
+        log.error "Error switching home schedule: ${e}"
+    }
+    return false
 }
 
 def setGlobalThermMode(String mode, Boolean isRetry = false) {
@@ -433,10 +523,25 @@ def parseHomeStatus(data) {
         state.thermMode = home.therm_mode
     }
 
-    // Index modules by ID for fast lookup
+    // Index modules by ID and extract relay/boiler status (NAPlug / NATherm1)
     def moduleById = [:]
+    def systemInfo = [:]
+    
     modules?.each { mod ->
         moduleById[mod.id] = mod
+        if (mod.boiler_status != null) {
+            systemInfo.boilerStatus = mod.boiler_status ? "on" : "off"
+        }
+        if (mod.wifi_strength != null) {
+            systemInfo.wifiDbm = mod.wifi_strength as Integer
+        }
+        if (mod.type == "NAPlug" && mod.reachable != null) {
+            systemInfo.relayReachable = mod.reachable.toString()
+        }
+    }
+
+    if (state.activeScheduleId && state.schedules) {
+        systemInfo.activeSchedule = state.schedules[state.activeScheduleId] ?: state.activeScheduleId
     }
 
     rooms.each { room ->
@@ -460,6 +565,6 @@ def parseHomeStatus(data) {
         def assignedModuleIds = state.roomModules?."${room.id}" ?: []
         def assignedModules = assignedModuleIds.collect { moduleById[it] }.findAll { it != null }
         
-        child.updateData(room, assignedModules, state.thermMode)
+        child.updateData(room, assignedModules, state.thermMode, systemInfo)
     }
 }

@@ -1,0 +1,30 @@
+{
+  "packageName": "Netatmo HomeStatus Integration",
+  "author": "Damian Kosik",
+  "version": "1.2.0",
+  "minimumHEVersion": "2.3.5",
+  "dateReleased": "2026-12-16",
+  "documentationLink": "https://github.com/DamianKosik/HubitatNetatmoIntegration/blob/main/README.md",
+  "communityLink": "https://github.com/DamianKosik/HubitatNetatmoIntegration",
+  "releaseNotes": "v1.2.0 - Added weekly heating schedule switching (/api/switchhomeschedule), boiler relay status (boiler_status), RF/Wi-Fi signal strength attributes, and HPM manifests.",
+  "apps": [
+    {
+      "id": "e8d4f3a1-6b2c-4e9a-9f1d-3c7b8a2e5d10",
+      "name": "Netatmo HomeStatus Integration",
+      "namespace": "custom",
+      "location": "https://raw.githubusercontent.com/DamianKosik/HubitatNetatmoIntegration/main/netatmo-homestatus-app.groovy",
+      "required": true,
+      "oauth": true,
+      "primary": true
+    }
+  ],
+  "drivers": [
+    {
+      "id": "a4c9e2b7-1f5d-4a8c-8e3b-7d6f9c1a4e21",
+      "name": "Netatmo Virtual Thermostat",
+      "namespace": "custom",
+      "location": "https://raw.githubusercontent.com/DamianKosik/HubitatNetatmoIntegration/main/netatmo-virtual-thermostat-driver.groovy",
+      "required": true
+    }
+  ]
+}
