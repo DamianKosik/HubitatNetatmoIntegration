@@ -1,0 +1,465 @@
+definition(
+    name: "Netatmo HomeStatus Integration",
+    namespace: "custom",
+    author: "Damian Kosik",
+    description: "Netatmo API (homestatus + homesdata + control + modes + battery + webhooks) integration for Hubitat",
+    category: "Convenience",
+    iconUrl: "",
+    iconX2Url: "",
+    oauth: true
+)
+
+preferences {
+    page(name: "mainPage")
+}
+
+def mainPage() {
+    dynamicPage(name: "mainPage", title: "Netatmo Configuration", install: true, uninstall: true) {
+        section("Netatmo API Credentials") {
+            input "clientId", "text", title: "Client ID (from dev.netatmo.com)", required: true
+            input "clientSecret", "password", title: "Client Secret (from dev.netatmo.com)", required: true
+            input "homeId", "text", title: "Home ID", required: true
+            input "pollInterval", "enum", title: "Fallback Polling Interval (minutes)", options: ["1", "5", "10", "15", "30"], defaultValue: "15"
+            input "overrideHours", "number", title: "Manual Setpoint Duration (hours, 0 = permanent)", defaultValue: 3, range: "0..24"
+        }
+        
+        if (clientId && clientSecret) {
+            section("OAuth2 Authorization") {
+                if (!state.accessToken) {
+                    createAccessToken()
+                }
+                def callbackUrl = "${getHubUID()}/apps/${app.id}/oauth/callback?access_token=${state.accessToken}"
+                def scopes = "read_thermostat%20write_thermostat%20read_station"
+                def oauthUrl = "https://api.netatmo.com/oauth2/authorize?client_id=${clientId}&redirect_uri=${URLEncoder.encode(getRedirectUrl(), 'UTF-8')}&scope=${scopes}&state=${URLEncoder.encode(callbackUrl, 'UTF-8')}"
+                
+                def statusText = state.refreshToken ? "Status: CONNECTED (click to refresh permissions)" : "Status: NOT CONNECTED (click to log in)"
+                href(name: "authHref", title: "Connect to Netatmo Account", required: false, url: oauthUrl, description: statusText)
+            }
+
+            section("Netatmo Webhook URL (Instant Push Updates)") {
+                if (!state.accessToken) {
+                    createAccessToken()
+                }
+                def webhookUrl = "https://cloud.hubitat.com/api/${getHubUID()}/apps/${app.id}/webhook?access_token=${state.accessToken}"
+                paragraph "Copy the URL below and paste it into the <b>Webhook URI</b> field in your app settings at <b>dev.netatmo.com</b>:"
+                paragraph "<div style='background:#f4f4f4;color:#111;padding:10px;border-radius:5px;word-break:break-all;font-family:monospace;font-size:12px;'>${webhookUrl}</div>"
+                if (state.lastWebhookTime) {
+                    paragraph "Last Webhook received: <b>${state.lastWebhookTime}</b> (Event: <i>${state.lastWebhookEvent ?: 'unknown'}</i>)"
+                }
+            }
+
+            if (state.authToken) {
+                section("Global Home Heating Mode") {
+                    paragraph "Current Home Mode: <b>${state.thermMode ?: 'unknown'}</b>"
+                    input "btnModeSchedule", "button", title: "Set Mode: Schedule (Normal)"
+                    input "btnModeAway", "button", title: "Set Mode: Away"
+                    input "btnModeHg", "button", title: "Set Mode: Frost Guard (HG)"
+                }
+            }
+        } else {
+            section("OAuth2 Authorization") {
+                paragraph "Enter Client ID and Client Secret first, then click 'Done' or refresh the page to display the authorization and webhook URLs."
+            }
+        }
+    }
+}
+
+def appButtonHandler(String btn) {
+    switch (btn) {
+        case "btnModeSchedule":
+            setGlobalThermMode("schedule")
+            break
+        case "btnModeAway":
+            setGlobalThermMode("away")
+            break
+        case "btnModeHg":
+            setGlobalThermMode("hg")
+            break
+    }
+}
+
+mappings {
+    path("/oauth/callback") { action: [GET: "oauthCallback"] }
+    path("/webhook") { action: [POST: "webhookHandler", GET: "webhookVerifyHandler"] }
+}
+
+def getRedirectUrl() {
+    return "https://cloud.hubitat.com/oauth/stateredirect"
+}
+
+def webhookVerifyHandler() {
+    log.debug "Received GET verification request on Netatmo webhook endpoint"
+    render status: 200, contentType: "text/plain", data: "OK"
+}
+
+def webhookHandler() {
+    def payload = request.JSON
+    log.debug "Received Netatmo Webhook payload: ${payload}"
+
+    if (!payload) {
+        render status: 200, contentType: "text/plain", data: "OK"
+        return
+    }
+
+    // Filter events for our configured home_id (if provided in payload)
+    def incomingHomeId = payload.home_id ?: payload.data?.home_id
+    if (incomingHomeId && homeId?.trim() && incomingHomeId != homeId.trim()) {
+        log.debug "Ignoring webhook for different home_id: ${incomingHomeId}"
+        render status: 200, contentType: "text/plain", data: "OK"
+        return
+    }
+
+    def eventType = payload.event_type ?: "push_event"
+    state.lastWebhookTime = new Date().format("yyyy-MM-dd HH:mm:ss", location.timeZone)
+    state.lastWebhookEvent = eventType
+    log.info "Netatmo Webhook triggered (${eventType}) - refreshing home status immediately."
+
+    // Trigger immediate poll (with 1s delay so Netatmo cloud finishes propagating state)
+    runIn(1, "pollHomeStatus")
+
+    render status: 200, contentType: "text/plain", data: "OK"
+}
+
+def oauthCallback() {
+    def code = params.code
+    if (!code) {
+        log.error "Missing 'code' parameter in OAuth response"
+        render contentType: "text/html", data: "<html><body><h3>Error: Missing authorization code.</h3></body></html>"
+        return
+    }
+
+    def tokenParams = [
+        uri: "https://api.netatmo.com/oauth2/token",
+        body: [
+            grant_type: "authorization_code",
+            client_id: clientId?.trim(),
+            client_secret: clientSecret?.trim(),
+            code: code,
+            redirect_uri: getRedirectUrl(),
+            scope: "read_thermostat write_thermostat read_station"
+        ]
+    ]
+    
+    try {
+        httpPost(tokenParams) { resp ->
+            if (resp.status == 200) {
+                state.authToken = resp.data.access_token
+                state.refreshToken = resp.data.refresh_token
+                log.info "Netatmo authorization (with write permissions) completed successfully!"
+                fetchHomeMetadata()
+            }
+        }
+        render contentType: "text/html", data: "<html><body><h3>Authorization successful! You can close this window and return to Hubitat.</h3></body></html>"
+    } catch (e) {
+        log.error "Error exchanging code for token: ${e}"
+        render contentType: "text/html", data: "<html><body><h3>Authorization error: ${e.message}</h3></body></html>"
+    }
+}
+
+def refreshAccessToken() {
+    if (!state.refreshToken) {
+        log.warn "Missing refreshToken - re-authorization required in app settings."
+        return false
+    }
+
+    def tokenParams = [
+        uri: "https://api.netatmo.com/oauth2/token",
+        body: [
+            grant_type: "refresh_token",
+            refresh_token: state.refreshToken,
+            client_id: clientId?.trim(),
+            client_secret: clientSecret?.trim()
+        ]
+    ]
+    
+    try {
+        httpPost(tokenParams) { resp ->
+            if (resp.status == 200) {
+                state.authToken = resp.data.access_token
+                state.refreshToken = resp.data.refresh_token
+                log.debug "Successfully refreshed Netatmo access token."
+                return true
+            }
+        }
+    } catch (e) {
+        log.error "Error refreshing token: ${e}"
+    }
+    return false
+}
+
+def installed() {
+    initialize()
+}
+
+def updated() {
+    unschedule()
+    initialize()
+}
+
+def initialize() {
+    if (state.authToken && homeId?.trim()) {
+        fetchHomeMetadata()
+        "runEvery${pollInterval}Minutes"(pollHomeStatus)
+        pollHomeStatus()
+    }
+}
+
+def fetchHomeMetadata(Boolean isRetry = false) {
+    if (!state.authToken || !homeId?.trim()) return
+
+    def params = [
+        uri: "https://api.netatmo.com/api/homesdata",
+        query: [home_id: homeId.trim()],
+        headers: ["Authorization": "Bearer ${state.authToken}"]
+    ]
+
+    try {
+        httpGet(params) { resp ->
+            if (resp.status == 200) {
+                def homes = resp.data?.body?.homes
+                def targetHome = homes?.find { it.id == homeId.trim() }
+                def roomMap = [:]
+                def roomModulesMap = [:]
+                
+                targetHome?.rooms?.each { room ->
+                    roomMap[room.id] = room.name
+                    if (room.module_ids) {
+                        roomModulesMap[room.id] = room.module_ids
+                    }
+                }
+                state.roomNames = roomMap
+                state.roomModules = roomModulesMap
+                if (targetHome?.therm_mode) {
+                    state.thermMode = targetHome.therm_mode
+                }
+                log.info "Fetched Netatmo room names and module mappings: ${roomMap}"
+            }
+        }
+    } catch (groovyx.net.http.HttpResponseException e) {
+        def errBody = e.response?.data ?: "No response body"
+        if ((e.statusCode == 403 || e.statusCode == 401) && !isRetry) {
+            log.info "Token expired while fetching home metadata (HTTP ${e.statusCode}), refreshing..."
+            if (refreshAccessToken()) {
+                fetchHomeMetadata(true)
+            }
+        } else {
+            log.warn "Failed to fetch home metadata (homesdata - HTTP ${e.statusCode}): ${errBody}"
+        }
+    } catch (e) {
+        log.warn "Failed to fetch home metadata (homesdata): ${e}"
+    }
+}
+
+def pollHomeStatus(Boolean isRetry = false) {
+    if (!state.authToken) {
+        log.warn "Missing authorization token. Please log in via app settings."
+        return
+    }
+
+    if (!homeId?.trim()) {
+        log.error "Home ID is empty! Please enter your Home ID in app settings."
+        return
+    }
+
+    if (!state.roomModules) {
+        fetchHomeMetadata()
+    }
+
+    def params = [
+        uri: "https://api.netatmo.com/api/homestatus",
+        query: [home_id: homeId.trim()],
+        headers: ["Authorization": "Bearer ${state.authToken}"]
+    ]
+
+    try {
+        httpGet(params) { resp ->
+            if (resp.status == 200) {
+                parseHomeStatus(resp.data)
+            }
+        }
+    } catch (groovyx.net.http.HttpResponseException e) {
+        def errBody = e.response?.data ?: "No response body"
+        if ((e.statusCode == 403 || e.statusCode == 401) && !isRetry) {
+            log.info "Token expired (HTTP ${e.statusCode}), refreshing..."
+            if (refreshAccessToken()) {
+                pollHomeStatus(true)
+            }
+        } else {
+            log.error "HTTP error while fetching homestatus (${e.statusCode}): ${errBody}"
+        }
+    } catch (e) {
+        log.error "Error connecting to Netatmo API: ${e}"
+    }
+}
+
+def setGlobalThermMode(String mode, Boolean isRetry = false) {
+    if (!state.authToken) {
+        log.warn "Missing authorization token."
+        return false
+    }
+
+    if (!(mode in ["schedule", "away", "hg"])) {
+        log.error "Invalid global heating mode requested: ${mode}"
+        return false
+    }
+
+    def params = [
+        uri: "https://api.netatmo.com/api/setthermmode",
+        headers: ["Authorization": "Bearer ${state.authToken}"],
+        body: [
+            home_id: homeId.trim(),
+            mode: mode
+        ]
+    ]
+
+    try {
+        httpPost(params) { resp ->
+            if (resp.status == 200) {
+                state.thermMode = mode
+                log.info "Global home heating mode set to: ${mode}"
+                runIn(3, "pollHomeStatus")
+                return true
+            }
+        }
+    } catch (groovyx.net.http.HttpResponseException e) {
+        def errBody = e.response?.data ?: "No response body"
+        if ((e.statusCode == 403 || e.statusCode == 401) && !isRetry) {
+            log.info "Token expired while setting global mode, refreshing..."
+            if (refreshAccessToken()) {
+                return setGlobalThermMode(mode, true)
+            }
+        } else {
+            log.error "HTTP error while setting global mode (${e.statusCode}): ${errBody}"
+        }
+    } catch (e) {
+        log.error "Error setting global heating mode: ${e}"
+    }
+    return false
+}
+
+def setRoomThermpoint(String roomId, BigDecimal temp, Boolean isRetry = false) {
+    if (!state.authToken) {
+        log.warn "Missing authorization token."
+        return false
+    }
+
+    def bodyParams = [
+        home_id: homeId.trim(),
+        room_id: roomId,
+        mode: "manual",
+        temp: temp
+    ]
+
+    def hours = overrideHours != null ? overrideHours.toInteger() : 3
+    if (hours > 0) {
+        long endtime = (now() / 1000L).toLong() + (hours * 3600L)
+        bodyParams.endtime = endtime
+    }
+
+    def params = [
+        uri: "https://api.netatmo.com/api/setroomthermpoint",
+        headers: ["Authorization": "Bearer ${state.authToken}"],
+        body: bodyParams
+    ]
+
+    try {
+        httpPost(params) { resp ->
+            if (resp.status == 200) {
+                log.info "Set temperature to ${temp}°C for room ${roomId}"
+                return true
+            }
+        }
+    } catch (groovyx.net.http.HttpResponseException e) {
+        def errBody = e.response?.data ?: "No response body"
+        if ((e.statusCode == 403 || e.statusCode == 401) && !isRetry) {
+            log.info "Token expired while setting temperature, refreshing..."
+            if (refreshAccessToken()) {
+                return setRoomThermpoint(roomId, temp, true)
+            }
+        } else {
+            log.error "HTTP error while setting temperature (${e.statusCode}): ${errBody}"
+        }
+    } catch (e) {
+        log.error "Error sending temperature setpoint to Netatmo: ${e}"
+    }
+    return false
+}
+
+def resumeRoomSchedule(String roomId, Boolean isRetry = false) {
+    if (!state.authToken) return false
+
+    def params = [
+        uri: "https://api.netatmo.com/api/setroomthermpoint",
+        headers: ["Authorization": "Bearer ${state.authToken}"],
+        body: [
+            home_id: homeId.trim(),
+            room_id: roomId,
+            mode: "home"
+        ]
+    ]
+
+    try {
+        httpPost(params) { resp ->
+            if (resp.status == 200) {
+                log.info "Resumed schedule for room ${roomId}"
+                return true
+            }
+        }
+    } catch (groovyx.net.http.HttpResponseException e) {
+        def errBody = e.response?.data ?: "No response body"
+        if ((e.statusCode == 403 || e.statusCode == 401) && !isRetry) {
+            if (refreshAccessToken()) {
+                return resumeRoomSchedule(roomId, true)
+            }
+        } else {
+            log.error "HTTP error while resuming schedule (${e.statusCode}): ${errBody}"
+        }
+    } catch (e) {
+        log.error "Error resuming schedule: ${e}"
+    }
+    return false
+}
+
+def parseHomeStatus(data) {
+    def home = data?.body?.home
+    def rooms = home?.rooms
+    def modules = home?.modules
+    if (!rooms) {
+        log.debug "No room data found in homestatus response."
+        return
+    }
+
+    if (home?.therm_mode) {
+        state.thermMode = home.therm_mode
+    }
+
+    // Index modules by ID for fast lookup
+    def moduleById = [:]
+    modules?.each { mod ->
+        moduleById[mod.id] = mod
+    }
+
+    rooms.each { room ->
+        def dni = "netatmo-room-${room.id}"
+        def friendlyName = state.roomNames?."${room.id}" ?: "Room ${room.id}"
+        def deviceLabel = "Netatmo ${friendlyName}"
+        
+        def child = getChildDevice(dni)
+        if (!child) {
+            log.info "Creating new device: ${deviceLabel} (${dni})"
+            child = addChildDevice("custom", "Netatmo Virtual Thermostat", dni, [
+                name: "Netatmo Virtual Thermostat",
+                label: deviceLabel,
+                isComponent: false
+            ])
+        } else if (child.label != deviceLabel && state.roomNames?."${room.id}") {
+            child.setLabel(deviceLabel)
+        }
+        
+        // Find all modules assigned to this room
+        def assignedModuleIds = state.roomModules?."${room.id}" ?: []
+        def assignedModules = assignedModuleIds.collect { moduleById[it] }.findAll { it != null }
+        
+        child.updateData(room, assignedModules, state.thermMode)
+    }
+}
